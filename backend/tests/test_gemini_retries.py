@@ -169,3 +169,72 @@ def test_attempts_are_logged(sleeps):
     calls = [r.llm_call for r in records if hasattr(r, "llm_call")]
     assert [(c["outcome"], c["attempts"]) for c in calls] == [("ok", 2), ("vlm_call_failed", 4)]
     assert sum(1 for r in records if r.getMessage().startswith("llm_retry")) == 1 + 3
+
+
+# --------------------------------------------------------------------------
+# Wall-clock deadline: a call that never returns is abandoned, not waited on.
+# --------------------------------------------------------------------------
+
+import threading  # noqa: E402
+import time  # noqa: E402
+
+
+@pytest.fixture
+def hanging_client(monkeypatch):
+    """A client whose call blocks until the test releases it (simulates the
+    36-minute SYN_SENT hang seen live). Released at teardown so no thread
+    outlives the test."""
+    monkeypatch.setattr(llm_provider.settings, "GEMINI_TIMEOUT_SECONDS", 0.2)
+    release = threading.Event()
+    client = MagicMock()
+    client.models.generate_content.side_effect = lambda **kwargs: release.wait(30) and _ok()
+    yield client
+    release.set()
+
+
+def test_hanging_call_is_abandoned_at_the_deadline_and_fails_safely(hanging_client, sleeps):
+    started = time.perf_counter()
+    with patch.object(llm_provider.genai, "Client", return_value=hanging_client):
+        extraction, raw = vlm.extract_label(b"x", "image/jpeg")
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 2.0  # bounded by the 0.2 s deadline, not by the hang
+    assert extraction.notes == "vlm_call_failed"
+    assert extraction.overall_confidence == 0.0  # -> LOW_CONFIDENCE -> human review
+    assert "wall-clock deadline" in raw
+    assert hanging_client.models.generate_content.call_count == 1  # a deadline is not retried
+    assert sleeps == []
+
+
+def test_hanging_generate_text_raises_unavailable(hanging_client, sleeps):
+    with patch.object(llm_provider.genai, "Client", return_value=hanging_client):
+        with pytest.raises(GenerationUnavailable):
+            generate_text("q")
+
+
+def test_hanging_pdf_parse_fails_safely(hanging_client, sleeps):
+    from app import po_ingest
+
+    with patch.object(llm_provider.genai, "Client", return_value=hanging_client):
+        parsed = po_ingest.parse_po_document(b"%PDF", "application/pdf", "po.pdf")
+    assert parsed.parse_failed and parsed.notes == "api_call_failed"
+
+
+def test_deadline_does_not_affect_fast_calls_or_swallow_errors(monkeypatch):
+    monkeypatch.setattr(llm_provider.settings, "GEMINI_TIMEOUT_SECONDS", 5.0)
+    assert llm_provider._run_with_deadline(lambda: 42, 5.0) == 42
+    with pytest.raises(ValueError, match="boom"):
+        llm_provider._run_with_deadline(lambda: (_ for _ in ()).throw(ValueError("boom")), 5.0)
+
+
+def test_deadline_runs_each_attempt_in_a_fresh_daemon_thread():
+    seen = []
+
+    def call():
+        seen.append((threading.current_thread().name, threading.current_thread().daemon))
+        return "ok"
+
+    llm_provider._run_with_deadline(call, 1.0)
+    llm_provider._run_with_deadline(call, 1.0)
+    assert seen == [("gemini-call", True), ("gemini-call", True)]
+    assert threading.current_thread() is threading.main_thread()

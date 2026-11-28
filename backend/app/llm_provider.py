@@ -23,6 +23,7 @@ import base64
 import logging
 import random
 import re
+import threading
 import time
 from typing import Any, Optional
 
@@ -156,6 +157,40 @@ _RETRYABLE_STATUS = {429, 503}
 _sleep = time.sleep
 
 
+class CallDeadlineExceeded(TimeoutError):
+    """The SDK call did not return within the wall-clock deadline and was
+    abandoned. Not retried; the caller fails safely (-> human review)."""
+
+
+def _run_with_deadline(fn, seconds: float):
+    """Runs fn() in a daemon thread and waits at most `seconds` for it.
+
+    The SDK's own HTTP timeout normally fires first. This is the backstop
+    that makes the limit a real wall-clock guarantee: on 2026-11-28 a live
+    call sat in a TCP connect (SYN_SENT over IPv6) for 36 minutes despite
+    the 30 s HTTP timeout. A hung thread is abandoned, not killed (Python
+    can't kill threads); it is a daemon, so it never blocks shutdown, and a
+    fresh thread per call means a hung one can't starve later calls.
+    """
+    outcome: dict = {}
+    done = threading.Event()
+
+    def target():
+        try:
+            outcome["value"] = fn()
+        except BaseException as exc:  # handed back to the calling thread below
+            outcome["error"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=target, name="gemini-call", daemon=True).start()
+    if not done.wait(seconds):
+        raise CallDeadlineExceeded(f"no response within the {seconds:g}s wall-clock deadline; call abandoned")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
 def _is_retryable(exc: Exception) -> bool:
     return isinstance(exc, genai_errors.APIError) and getattr(exc, "code", None) in _RETRYABLE_STATUS
 
@@ -172,7 +207,8 @@ def _backoff_seconds(retry_index: int) -> float:
 
 
 def _with_retries(call, *, op: str, model: str):
-    """Runs call(), retrying up to GEMINI_MAX_RETRIES times on 429/503.
+    """Runs call() under the wall-clock deadline, retrying up to
+    GEMINI_MAX_RETRIES times on 429/503.
     Returns (result, attempts). Re-raises the last exception when retries
     are exhausted or the error isn't retryable - callers turn that into
     their normal safe failure."""
@@ -180,7 +216,7 @@ def _with_retries(call, *, op: str, model: str):
     while True:
         attempt += 1
         try:
-            return call(), attempt
+            return _run_with_deadline(call, settings.GEMINI_TIMEOUT_SECONDS), attempt
         except Exception as exc:
             retries_used = attempt - 1
             if not _is_retryable(exc) or retries_used >= settings.GEMINI_MAX_RETRIES:
