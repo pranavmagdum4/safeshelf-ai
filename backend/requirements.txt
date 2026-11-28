@@ -1,0 +1,14 @@
+fastapi
+uvicorn[standard]
+sqlmodel
+sqlalchemy
+psycopg[binary]
+pydantic-settings
+anthropic
+python-multipart
+pytest
+PyJWT
+bcrypt
+reportlab
+pillow
+sentence-transformers

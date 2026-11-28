@@ -1,0 +1,64 @@
+/* Design tokens (Phase 16). Values are drawn from colors already shipped
+   and browser-tested in earlier phases (ScanPage, ReviewPage, WorklistPage,
+   FlagChip) so this centralizes the existing palette rather than changing
+   it out from under already-verified screens. */
+:root {
+  /* Brand */
+  --color-primary: #2a5adf;
+  --color-primary-dark: #1e3fa8;
+  --color-primary-bg: #eef2ff;
+
+  /* Semantic status - flag severity / FEFO risk share this palette across
+     the whole app: green = approved/OK, amber = warning/WATCH, red =
+     critical/PULL_NOW. */
+  --color-success: #1a6b1a;
+  --color-success-bg: #e6f7e6;
+  --color-success-border: #2a2;
+  --color-warning: #7a5c00;
+  --color-warning-bg: #fef3cd;
+  --color-warning-border: #d4a017;
+  --color-critical: #900;
+  --color-critical-bg: #fdd;
+  --color-critical-border: #c00;
+
+  /* Neutrals */
+  --color-text: #1a1a1a;
+  --color-text-muted: #666;
+  --color-text-faint: #999;
+  --color-border: #ddd;
+  --color-surface: #ffffff;
+  --color-surface-muted: #f7f7f7;
+  --color-bg: #fafafa;
+
+  /* Spacing scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  /* Radii */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-pill: 999px;
+
+  /* Type scale */
+  --font-size-xs: 0.75rem;
+  --font-size-sm: 0.85rem;
+  --font-size-base: 1rem;
+  --font-size-lg: 1.1rem;
+  --font-size-xl: 1.4rem;
+  --font-size-2xl: 1.8rem;
+
+  /* Elevation */
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.08);
+  --shadow-md: 0 2px 10px rgba(0, 0, 0, 0.12);
+
+  /* Layout */
+  --sidebar-width: 224px;
+  --bottom-tabs-height: 60px;
+  --tap-target-min: 44px;
+  --breakpoint-desktop: 768px;
+}

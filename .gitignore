@@ -1,0 +1,58 @@
+# ---- Secrets / env (only the committed template is allowed) ----
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+service-account*.json
+*-credentials.json
+gcp-key*.json
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# ---- Node / JS ----
+node_modules/
+dist/
+build/
+.vite/
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ---- Angular ----
+.angular/
+out-tsc/
+
+# ---- App runtime data (uploaded evidence images, generated memos) ----
+backend/uploads/
+uploads/
+
+# ---- Local data / large binaries ----
+backups/
+*.sql
+*.dump
+*.db
+*.sqlite3
+*.pptx
+*.mp4
+
+# ---- Logs / OS / editors ----
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# ---- Original Zepto-era docs (local reference only, internal material) ----
+docs/original/
