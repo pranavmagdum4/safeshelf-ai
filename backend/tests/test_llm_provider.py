@@ -7,6 +7,12 @@ from app import llm_provider
 from app.llm_provider import GenerationUnavailable, generate_text
 
 
+@pytest.fixture(autouse=True)
+def _anthropic_provider(monkeypatch):
+    # These tests cover the Anthropic option; Gemini is covered in test_vlm_gemini.py.
+    monkeypatch.setattr(llm_provider.settings, "LLM_PROVIDER", "anthropic")
+
+
 def _fake_response(text="A generated response.", stop_reason="end_turn"):
     return SimpleNamespace(stop_reason=stop_reason, content=[SimpleNamespace(type="text", text=text)])
 
