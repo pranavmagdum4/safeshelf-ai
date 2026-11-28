@@ -133,10 +133,10 @@ def test_simulate_routes_to_store_by_subject_code(client, cleanup):
 
 
 def test_simulate_pdf_attachment_creates_draft_po(client, cleanup, monkeypatch):
-    # Mocks the Claude-calling function (not our own mapping/persistence
+    # Mocks the model-calling function (not our own mapping/persistence
     # logic) so this test is fast, free, and deterministic - the live PDF
     # path was already verified manually against the real API in Phase 10.
-    def fake_parse_via_claude(file_bytes: bytes) -> po_ingest.ParsedPO:
+    def fake_parse_via_model(file_bytes: bytes) -> po_ingest.ParsedPO:
         return po_ingest.ParsedPO(
             document_type=po_ingest.DocumentType.PO,
             po_number="PO-EMAIL-PDF-1",
@@ -146,7 +146,7 @@ def test_simulate_pdf_attachment_creates_draft_po(client, cleanup, monkeypatch):
             raw_response="{}",
         )
 
-    monkeypatch.setattr(po_ingest, "_parse_via_claude", fake_parse_via_claude)
+    monkeypatch.setattr(po_ingest, "_parse_via_model", fake_parse_via_model)
 
     res = client.post(
         "/api/email/simulate",

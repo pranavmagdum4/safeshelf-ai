@@ -1,17 +1,15 @@
-import base64
 import csv
 import difflib
 import io
-import json
 import re
 from datetime import date, datetime
 from typing import Optional
 
-import anthropic
 from pydantic import BaseModel, Field, ValidationError
 from sqlmodel import Session, select
 
 from app.config import settings
+from app.llm_provider import PARSE_FAILED, VLM_CALL_FAILED, extract_structured
 from app.models import DocumentType, POLine, POSource, POStatus, Product, PurchaseOrder, Supplier
 from app.reconciliation import FLAG_SEVERITY, FlagCode
 
@@ -20,26 +18,7 @@ delivery challans, and ASNs used in Indian FMCG retail receiving.
 
 First classify what kind of document this is, then extract identity and line-item data.
 
-Return a SINGLE valid JSON object and nothing else (no markdown, no prose):
-{
-  "document_type": "PO" | "INVOICE" | "DELIVERY_CHALLAN" | "ASN" | "UNKNOWN",
-  "po_number": string | null,
-  "supplier_name": string | null,
-  "expected_delivery_date": "YYYY-MM-DD" | null,
-  "lines": [
-    {
-      "product_text": string,
-      "qty": integer | null,
-      "expected_batch": string | null,
-      "expected_mfg_date": "YYYY-MM-DD" | null,
-      "expected_expiry_date": "YYYY-MM-DD" | null,
-      "unit_cost": number | null,
-      "confidence": 0.0-1.0
-    }
-  ],
-  "overall_confidence": 0.0-1.0,
-  "notes": string | null
-}
+Dates are ISO "YYYY-MM-DD". Confidences are 0.0-1.0.
 
 Rules:
 - Indian dates are DD/MM/YYYY. Interpret "10/11/2025" as 10 November 2025.
@@ -103,10 +82,40 @@ class StructuredExtraction(BaseModel):
     notes: Optional[str] = None
 
 
-def _strip_code_fences(text: str) -> str:
-    text = text.strip()
-    match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.DOTALL)
-    return match.group(1) if match else text
+class _WireLine(BaseModel):
+    """Wire schema (response_schema) for one document line. Dates as plain
+    strings, no defaults; mapped into StructuredLine and validated there."""
+
+    product_text: str
+    qty: Optional[int]
+    expected_batch: Optional[str]
+    expected_mfg_date: Optional[str] = Field(description="YYYY-MM-DD or null")
+    expected_expiry_date: Optional[str] = Field(description="YYYY-MM-DD or null")
+    unit_cost: Optional[float] = Field(description="per-unit buying price, only if literally printed")
+    confidence: float = Field(description="0.0-1.0")
+
+
+class _WireDocument(BaseModel):
+    document_type: DocumentType
+    po_number: Optional[str]
+    supplier_name: Optional[str]
+    expected_delivery_date: Optional[str] = Field(description="YYYY-MM-DD or null")
+    lines: list[_WireLine]
+    overall_confidence: float = Field(description="0.0-1.0")
+    notes: Optional[str]
+
+
+def _blank_to_none(value: Optional[str]) -> Optional[str]:
+    return value if value is None or value.strip() else None
+
+
+def _wire_to_structured_dict(wire: _WireDocument) -> dict:
+    data = wire.model_dump()
+    data["expected_delivery_date"] = _blank_to_none(data["expected_delivery_date"])
+    for line in data["lines"]:
+        line["expected_mfg_date"] = _blank_to_none(line["expected_mfg_date"])
+        line["expected_expiry_date"] = _blank_to_none(line["expected_expiry_date"])
+    return data
 
 
 def parse_date_flexible(value: Optional[str]) -> Optional[date]:
@@ -125,7 +134,7 @@ def parse_date_flexible(value: Optional[str]) -> Optional[date]:
 
 
 def structured_to_parsed_po(structured: StructuredExtraction, raw_response: str = "") -> ParsedPO:
-    """Pure function: maps Claude's validated structured JSON output into our
+    """Pure function: maps the model's validated structured output into our
     ParsedPO/ParsedLine shape. A line missing product_text or qty is skipped
     (and counted) rather than persisted with invented data.
     """
@@ -245,53 +254,34 @@ def _parse_csv(file_bytes: bytes) -> ParsedPO:
     )
 
 
-def _parse_via_claude(file_bytes: bytes) -> ParsedPO:
-    client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
-    doc_b64 = base64.standard_b64encode(file_bytes).decode("utf-8")
+def _parse_via_model(file_bytes: bytes) -> ParsedPO:
+    parsed, raw_text, failure = extract_structured(
+        file_bytes, ALLOWED_PDF_MEDIA_TYPE, DOCUMENT_PARSE_PROMPT, _WireDocument, 4096
+    )
+    if failure == VLM_CALL_FAILED:
+        # Documents have always reported a call failure as api_call_failed.
+        detail = raw_text.removeprefix(f"{VLM_CALL_FAILED}: ")
+        return ParsedPO(parse_failed=True, raw_response=f"api_call_failed: {detail}", notes="api_call_failed")
+    if failure:
+        return ParsedPO(parse_failed=True, raw_response=raw_text, notes=failure)
 
     try:
-        response = client.messages.create(
-            model=settings.VLM_MODEL,
-            max_tokens=4096,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "document",
-                            "source": {"type": "base64", "media_type": ALLOWED_PDF_MEDIA_TYPE, "data": doc_b64},
-                        },
-                        {"type": "text", "text": DOCUMENT_PARSE_PROMPT},
-                    ],
-                }
-            ],
-        )
-        raw_text = next((block.text for block in response.content if block.type == "text"), "")
-    except Exception as exc:
-        return ParsedPO(parse_failed=True, raw_response=f"api_call_failed: {exc}", notes="api_call_failed")
-
-    if response.stop_reason == "max_tokens":
-        return ParsedPO(parse_failed=True, raw_response=raw_text, notes="response_truncated_at_max_tokens")
-
-    try:
-        cleaned = _strip_code_fences(raw_text)
-        data = json.loads(cleaned)
-        structured = StructuredExtraction.model_validate(data)
-    except (json.JSONDecodeError, ValidationError):
-        return ParsedPO(parse_failed=True, raw_response=raw_text, notes="parse_failed")
+        structured = StructuredExtraction.model_validate(_wire_to_structured_dict(parsed))
+    except ValidationError:
+        return ParsedPO(parse_failed=True, raw_response=raw_text, notes=PARSE_FAILED)
 
     return structured_to_parsed_po(structured, raw_response=raw_text)
 
 
 def parse_po_document(file_bytes: bytes, media_type: str, filename: str) -> ParsedPO:
     """Sends CSV as local structured parsing (no VLM call - it's already
-    structured data), PDF as a Claude document block (per convention, no OCR
-    library). Never raises: any failure returns ParsedPO(parse_failed=True).
+    structured data), PDF as an application/pdf part to the configured model
+    (per convention, no OCR library). Never raises: any failure returns ParsedPO(parse_failed=True).
     """
     is_csv = media_type in ("text/csv", "application/vnd.ms-excel") or filename.lower().endswith(".csv")
     if is_csv:
         return _parse_csv(file_bytes)
-    return _parse_via_claude(file_bytes)
+    return _parse_via_model(file_bytes)
 
 
 def _normalize(text: str) -> str:
