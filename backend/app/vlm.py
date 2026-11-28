@@ -1,36 +1,16 @@
-import base64
-import json
 import re
 from datetime import date
 from typing import Optional
 
-import anthropic
 from pydantic import BaseModel, Field, ValidationError
 
 from app import gs1
 from app.config import settings
+from app.llm_provider import PARSE_FAILED, extract_structured
 
 EXTRACTION_PROMPT = """You are a precise label-extraction engine for food/grocery packaging in India.
 Extract ONLY what is visibly printed on the label in this image. Do not guess.
-
-Return a SINGLE valid JSON object and nothing else (no markdown, no prose):
-{
-  "product_name": string | null,
-  "brand": string | null,
-  "batch_or_lot": string | null,
-  "manufacturing_date": "YYYY-MM-DD" | null,
-  "expiry_or_use_by_date": "YYYY-MM-DD" | null,
-  "net_quantity": string | null,
-  "barcode_digits": string | null,
-  "field_confidence": {
-     "expiry_or_use_by_date": 0.0-1.0,
-     "manufacturing_date": 0.0-1.0,
-     "batch_or_lot": 0.0-1.0,
-     "product_name": 0.0-1.0
-  },
-  "overall_confidence": 0.0-1.0,
-  "notes": string | null
-}
+Dates are ISO "YYYY-MM-DD". Confidences are 0.0-1.0.
 
 Rules:
 - Indian dates are DD/MM/YYYY. Interpret "10/11/2025" as 10 November 2025.
@@ -66,64 +46,92 @@ class VLMExtraction(BaseModel):
     case_position: Optional[str] = None
 
 
+# --------------------------------------------------------------------------
+# Wire schemas: what the model is constrained to return (response_schema).
+# Flat (no nested objects), dates as plain strings, no defaults, so every
+# field is required-but-nullable. They are mapped into VLMExtraction - the
+# only shape downstream code sees - and validated exactly as before, so a
+# malformed date still fails validation and routes to review.
+# --------------------------------------------------------------------------
+
+
+class _WireLabel(BaseModel):
+    product_name: Optional[str]
+    brand: Optional[str]
+    batch_or_lot: Optional[str]
+    manufacturing_date: Optional[str] = Field(description="YYYY-MM-DD or null")
+    expiry_or_use_by_date: Optional[str] = Field(description="YYYY-MM-DD or null")
+    net_quantity: Optional[str]
+    barcode_digits: Optional[str]
+    confidence_expiry_or_use_by_date: float = Field(description="0.0-1.0")
+    confidence_manufacturing_date: float = Field(description="0.0-1.0")
+    confidence_batch_or_lot: float = Field(description="0.0-1.0")
+    confidence_product_name: float = Field(description="0.0-1.0")
+    overall_confidence: float = Field(description="0.0-1.0; the worst of the safety-critical fields")
+    notes: Optional[str]
+
+
+class _WireCase(_WireLabel):
+    case_position: str = Field(description='coarse position in the photo, e.g. "top-left", "center"')
+
+
+class _WireBarcode(BaseModel):
+    ai_text: Optional[str] = Field(description='AI groups exactly as printed, e.g. "(01)00614141007349(17)261231(10)ABC123"')
+    confidence: float = Field(description="0.0-1.0")
+    notes: Optional[str]
+
+
+def _blank_to_none(value: Optional[str]) -> Optional[str]:
+    return value if value is None or value.strip() else None
+
+
+def _wire_to_extraction_dict(wire: _WireLabel) -> dict:
+    data = {
+        "product_name": wire.product_name,
+        "brand": wire.brand,
+        "batch_or_lot": wire.batch_or_lot,
+        "manufacturing_date": _blank_to_none(wire.manufacturing_date),
+        "expiry_or_use_by_date": _blank_to_none(wire.expiry_or_use_by_date),
+        "net_quantity": wire.net_quantity,
+        "barcode_digits": wire.barcode_digits,
+        "field_confidence": {
+            "expiry_or_use_by_date": wire.confidence_expiry_or_use_by_date,
+            "manufacturing_date": wire.confidence_manufacturing_date,
+            "batch_or_lot": wire.confidence_batch_or_lot,
+            "product_name": wire.confidence_product_name,
+        },
+        "overall_confidence": wire.overall_confidence,
+        "notes": wire.notes,
+    }
+    if isinstance(wire, _WireCase):
+        data["case_position"] = wire.case_position
+    return data
+
+
 def _empty_fallback(notes: str) -> VLMExtraction:
     return VLMExtraction(overall_confidence=0.0, notes=notes)
 
 
-def _strip_code_fences(text: str) -> str:
-    text = text.strip()
-    match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.DOTALL)
-    return match.group(1) if match else text
-
-
 def extract_label(image_bytes: bytes, media_type: str) -> tuple[VLMExtraction, str]:
-    """Calls Claude vision on the label image. Never raises: any API, parse,
-    or validation failure returns a low-confidence empty extraction so the
-    scan always routes to human review instead of crashing or hallucinating.
+    """Runs the configured vision model on the label image. Never raises:
+    any API, parse, or validation failure returns a low-confidence empty
+    extraction so the scan always routes to human review instead of crashing
+    or hallucinating.
     """
     if media_type not in ALLOWED_MEDIA_TYPES:
         media_type = "image/jpeg"
 
-    client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
-    image_b64 = base64.standard_b64encode(image_bytes).decode("utf-8")
+    # Headroom for cartons that prompt a long "notes" field (e.g. multi-label
+    # ambiguity) plus any model reasoning tokens - 1024 was observed
+    # truncating mid-JSON.
+    parsed, raw_text, failure = extract_structured(image_bytes, media_type, EXTRACTION_PROMPT, _WireLabel, 4096)
+    if failure:
+        return _empty_fallback(failure), raw_text
 
     try:
-        response = client.messages.create(
-            model=settings.VLM_MODEL,
-            # Headroom for cartons that prompt a long "notes" field (e.g.
-            # multi-label ambiguity) plus any model reasoning tokens before
-            # the JSON text block - 1024 was observed truncating mid-JSON.
-            max_tokens=4096,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "source": {"type": "base64", "media_type": media_type, "data": image_b64},
-                        },
-                        {"type": "text", "text": EXTRACTION_PROMPT},
-                    ],
-                }
-            ],
-        )
-        raw_text = next((block.text for block in response.content if block.type == "text"), "")
-    except Exception as exc:
-        raw_text = f"vlm_call_failed: {exc}"
-        return _empty_fallback("vlm_call_failed"), raw_text
-
-    if response.stop_reason == "max_tokens":
-        # Response was cut off mid-generation - the JSON is almost certainly
-        # incomplete. Distinguish this from a genuine parse failure so it's
-        # diagnosable later, and never try to parse known-truncated text.
-        return _empty_fallback("response_truncated_at_max_tokens"), raw_text
-
-    try:
-        cleaned = _strip_code_fences(raw_text)
-        data = json.loads(cleaned)
-        extraction = VLMExtraction.model_validate(data)
-    except (json.JSONDecodeError, ValidationError):
-        return _empty_fallback("parse_failed"), raw_text
+        extraction = VLMExtraction.model_validate(_wire_to_extraction_dict(parsed))
+    except ValidationError:
+        return _empty_fallback(PARSE_FAILED), raw_text
 
     return extraction, raw_text
 
@@ -131,35 +139,14 @@ def extract_label(image_bytes: bytes, media_type: str) -> tuple[VLMExtraction, s
 MULTI_EXTRACTION_PROMPT = """You are a precise label-extraction engine for food/grocery packaging in India.
 This photo may show MULTIPLE distinct product cases/labels (e.g. a stacked pallet or a shelf of cartons).
 Identify EVERY distinct case/label visible and extract each one separately. Do not guess.
-
-Return a SINGLE valid JSON ARRAY and nothing else (no markdown, no prose) - one object per distinct case:
-[
-  {
-    "case_position": string,
-    "product_name": string | null,
-    "brand": string | null,
-    "batch_or_lot": string | null,
-    "manufacturing_date": "YYYY-MM-DD" | null,
-    "expiry_or_use_by_date": "YYYY-MM-DD" | null,
-    "net_quantity": string | null,
-    "barcode_digits": string | null,
-    "field_confidence": {
-       "expiry_or_use_by_date": 0.0-1.0,
-       "manufacturing_date": 0.0-1.0,
-       "batch_or_lot": 0.0-1.0,
-       "product_name": 0.0-1.0
-    },
-    "overall_confidence": 0.0-1.0,
-    "notes": string | null
-  }
-]
+Return one entry per distinct case. Dates are ISO "YYYY-MM-DD". Confidences are 0.0-1.0.
 
 Rules:
 - "case_position" is a coarse description of where this case sits in the photo, e.g. "top-left",
   "center", "bottom-right".
-- Identify EVERY distinct case. If only one case is visible, return an array of exactly one object.
+- Identify EVERY distinct case. If only one case is visible, return exactly one entry.
 - NEVER merge two distinct cases into a single entry, and NEVER invent a case that isn't visibly present.
-- If a case's label is unreadable or ambiguous, STILL include it as its own array entry with null fields
+- If a case's label is unreadable or ambiguous, STILL include it as its own entry with null fields
   and low overall_confidence - never silently drop an unreadable case. A missing row in the results is
   worse than a flagged one; that case must still route to human review, not vanish.
 - Indian dates are DD/MM/YYYY. Interpret "10/11/2025" as 10 November 2025.
@@ -179,42 +166,20 @@ def extract_labels_multi(image_bytes: bytes, media_type: str) -> tuple[list[VLME
     if media_type not in ALLOWED_MEDIA_TYPES:
         media_type = "image/jpeg"
 
-    client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
-    image_b64 = base64.standard_b64encode(image_bytes).decode("utf-8")
+    parsed, raw_text, failure = extract_structured(
+        image_bytes, media_type, MULTI_EXTRACTION_PROMPT, list[_WireCase], settings.VLM_MULTI_MAX_TOKENS
+    )
+    if failure:
+        return [_empty_fallback(failure)], raw_text
+
+    if not parsed:
+        # An empty array means "no cases" - never treat that as success.
+        return [_empty_fallback(PARSE_FAILED)], raw_text
 
     try:
-        response = client.messages.create(
-            model=settings.VLM_MODEL,
-            max_tokens=settings.VLM_MULTI_MAX_TOKENS,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "source": {"type": "base64", "media_type": media_type, "data": image_b64},
-                        },
-                        {"type": "text", "text": MULTI_EXTRACTION_PROMPT},
-                    ],
-                }
-            ],
-        )
-        raw_text = next((block.text for block in response.content if block.type == "text"), "")
-    except Exception as exc:
-        raw_text = f"vlm_call_failed: {exc}"
-        return [_empty_fallback("vlm_call_failed")], raw_text
-
-    if response.stop_reason == "max_tokens":
-        return [_empty_fallback("response_truncated_at_max_tokens")], raw_text
-
-    try:
-        cleaned = _strip_code_fences(raw_text)
-        data = json.loads(cleaned)
-        if not isinstance(data, list) or not data:
-            raise ValueError("expected a non-empty JSON array")
-        extractions = [VLMExtraction.model_validate(item) for item in data]
-    except (json.JSONDecodeError, ValidationError, ValueError):
-        return [_empty_fallback("parse_failed")], raw_text
+        extractions = [VLMExtraction.model_validate(_wire_to_extraction_dict(item)) for item in parsed]
+    except ValidationError:
+        return [_empty_fallback(PARSE_FAILED)], raw_text
 
     return extractions, raw_text
 
@@ -222,13 +187,6 @@ def extract_labels_multi(image_bytes: bytes, media_type: str) -> tuple[list[VLME
 BARCODE_EXTRACTION_PROMPT = """You are reading a GS1-128 case barcode printed on food/grocery packaging in India.
 Below or beside the barcode there is usually a Human-Readable Interpretation (HRI) line that prints each
 GS1 Application Identifier in parentheses followed by its value, e.g. "(01)00614141007349(17)261231(10)ABC123".
-
-Return a SINGLE valid JSON object and nothing else (no markdown, no prose):
-{
-  "ai_text": string | null,
-  "confidence": 0.0-1.0,
-  "notes": string | null
-}
 
 Rules:
 - "ai_text" must be the AI groups transcribed EXACTLY as printed, each as "(NN)value", concatenated with
@@ -270,52 +228,27 @@ def extract_barcode_gs1(image_bytes: bytes, media_type: str) -> tuple[VLMExtract
     if media_type not in ALLOWED_MEDIA_TYPES:
         media_type = "image/jpeg"
 
-    client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
-    image_b64 = base64.standard_b64encode(image_bytes).decode("utf-8")
+    parsed, raw_text, failure = extract_structured(
+        image_bytes, media_type, BARCODE_EXTRACTION_PROMPT, _WireBarcode, 1024
+    )
+    if failure:
+        return _empty_fallback(failure), raw_text
 
-    try:
-        response = client.messages.create(
-            model=settings.VLM_MODEL,
-            max_tokens=1024,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "source": {"type": "base64", "media_type": media_type, "data": image_b64},
-                        },
-                        {"type": "text", "text": BARCODE_EXTRACTION_PROMPT},
-                    ],
-                }
-            ],
-        )
-        raw_text = next((block.text for block in response.content if block.type == "text"), "")
-    except Exception as exc:
-        return _empty_fallback("vlm_call_failed"), f"vlm_call_failed: {exc}"
-
-    if response.stop_reason == "max_tokens":
-        return _empty_fallback("response_truncated_at_max_tokens"), raw_text
-
-    try:
-        cleaned = _strip_code_fences(raw_text)
-        data = json.loads(cleaned)
-        ai_text = data.get("ai_text")
-        read_confidence = float(data.get("confidence") or 0.0)
-        notes = data.get("notes")
-    except (json.JSONDecodeError, AttributeError, TypeError, ValueError):
-        return _empty_fallback("parse_failed"), raw_text
+    ai_text = parsed.ai_text
+    read_confidence = float(parsed.confidence or 0.0)
+    notes = parsed.notes
 
     if not ai_text:
         return VLMExtraction(overall_confidence=read_confidence, notes=notes or "barcode unreadable"), raw_text
 
-    parsed = gs1.parse_gs1(_gs1_stream_from_ai_text(ai_text))
-    confidence = 0.95 if "expiry_date" in parsed else read_confidence
+    # Deterministic: the model only transcribes; parsing is pure code.
+    parsed_gs1 = gs1.parse_gs1(_gs1_stream_from_ai_text(ai_text))
+    confidence = 0.95 if "expiry_date" in parsed_gs1 else read_confidence
 
     extraction = VLMExtraction(
-        barcode_digits=parsed.get("gtin"),
-        batch_or_lot=parsed.get("batch"),
-        expiry_or_use_by_date=parsed.get("expiry_date"),
+        barcode_digits=parsed_gs1.get("gtin"),
+        batch_or_lot=parsed_gs1.get("batch"),
+        expiry_or_use_by_date=parsed_gs1.get("expiry_date"),
         overall_confidence=confidence,
         notes=notes,
     )
