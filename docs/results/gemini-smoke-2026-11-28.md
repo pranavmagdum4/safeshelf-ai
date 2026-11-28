@@ -51,15 +51,58 @@ Nine images can't establish calibration. It needs a labelled set of real dock ph
 
 ### Fix now vs. known limitation
 
-**Recommended fix (small, inside the vendor seam):** add a client timeout and bounded retry for 429/503 in `llm_provider._genai_client()`. Today a 503 degrades correctly to `vlm_call_failed` and routes to review, but a slow call can block the scan request for up to about 2 minutes (runs 1–2), and 3 of the 12 attempts hit 503. It has not been changed yet; that needs approval.
+**Fixed after this run** (see "Fixes applied" below):
+
+- **Timeout and retries.** A slow call could block a scan for up to about 2 minutes (runs 1–2), and 3 of the 12 attempts hit 503.
+- **Wrong values pre-filled on illegible labels** (run 5).
 
 **Known limitations, not for tonight:**
 
-- **Plausible wrong values on illegible labels (run 5).** This is a prompt and UX question, for example highlighting fields below a per-field confidence. It is not a threshold change.
 - **Latency of 6–18 s per label even at `thinking_level=low`.** `low` is the lowest level `gemini-3.8-flash` accepts.
 - **SKU_MISMATCH can't fire from `POST /api/scans`.** `_match_po_line` selects the PO line by the matched product, so the two always agree. This pre-dates the migration.
 - **The GS1 path reports per-field confidence as 0.0.** This pre-dates the migration.
 - **The seed photos' printed dates have gone stale**, so the demo scenario no longer contains a label that auto-approves.
+- **AUTO_APPROVED scans never create a `Batch`.** Only a supervisor's approval (`actions.approve_scan`) creates one, so auto-approved stock never reaches the FEFO worklist. This pre-dates the migration.
+
+## Fixes applied
+
+### 1. Timeout, retries and a hard wall-clock deadline
+
+Commits `661ff1f` and `e9fff65`.
+
+- **Retries:** each Gemini call gets a 30 s HTTP timeout and up to 3 retries on 429/503, with exponential backoff and jitter (about 1–2 s, 2–4 s, 4–8 s). The SDK's own retries are switched off, so this is the only retry policy.
+- **Deadline:** each attempt also runs under a hard 30 s wall-clock deadline.
+- **Failure:** once retries are exhausted or the deadline passes, the call fails safely (`vlm_call_failed` → LOW_CONFIDENCE → human review).
+
+Three things during the attempted re-run on the evening of 2026-11-28 led to the deadline:
+
+- **504s:** case 3 got `504 DEADLINE_EXCEEDED` on all 5 attempts over about 13 minutes. The 30 s timeout is sent to the server as its deadline, so the server gave up at about 29 s each time. The same image took 6 s earlier in the evening.
+- **Quota:** case 5 got `429 RESOURCE_EXHAUSTED` ("exceeded your current quota"). That is the free-tier daily quota, not a short rate limit, so retrying cannot help until it resets.
+- **36-minute hang:** one call hung for 36 minutes despite the 30 s HTTP timeout. A stack sample showed it blocked in a TCP connect, with an IPv6 socket to Google's API stuck in `SYN_SENT`. Against an address that never answers, the SDK's timeout fired at exactly the configured value, so the hang came from something the HTTP timeout doesn't cover. Hence the deadline, which doesn't depend on the SDK's network layer. Tests simulate a call that never returns on the label, PDF and text-generation paths.
+
+### 2. Field-confidence guard
+
+**Problem (run 5).** On a heavily blurred label, Gemini didn't return null. It returned a plausible but wrong expiry (2024-07-09; truth 2026-07-09) and batch (ADH240624; truth ADHI260624), at 0.65–0.75 field confidence. LOW_CONFIDENCE still routed the scan to a human, but the review screen pre-filled those wrong values. A busy supervisor could have confirmed them.
+
+**Fix.**
+
+- **Prompt.** The label and pallet prompts now say: if a field is not clearly legible, return null; never infer or guess a year, date or batch.
+- **Deterministic guard in code.** `vlm.apply_field_confidence_guard` checks expiry, mfg date, batch and product name. Any of them whose field confidence is below `FIELD_CONFIDENCE_MIN = 0.80` is stored as null and listed in `unverified_fields`. The model's original value is kept only in the raw model response (`ScanEvent.vlm_raw`), for audit. The GS1 path is exempt, because its values come from the deterministic barcode parser.
+- **Review routing.** `reconcile()` raises LOW_CONFIDENCE whenever any field is unverified, even if overall confidence clears 0.85. A scan with one shaky field can never auto-approve. A blanked expiry also trips UNREADABLE_EXPIRY.
+- **Review screen and approval.** The review screen shows unverified fields as empty with an "unverified" badge. Approve stays disabled until the supervisor types the expiry and batch from the physical label. The API enforces the same rule: approval returns 400 if an unverified expiry or batch isn't typed.
+
+**Tests.** `backend/tests/test_field_confidence_guard.py`, 12 tests:
+
+- **Run-5 replica:** `test_guard_run5_replica_blanks_wrong_values` feeds the exact run-5 confidences (0.75 / 0.75 / 0.65 / 0.80). It asserts that expiry, mfg and batch are blanked and marked unverified, and that the 0.80 product name is kept (the threshold is inclusive).
+- **Raw value kept for audit:** `test_extract_label_applies_guard_and_raw_keeps_model_value` runs the same response through the real extraction path with a mocked client. The wrong values are gone from the extraction and remain only in the raw text.
+- **End to end:** an API test creates the scan and checks that the stored fields are null. It then tries to approve without typing the fields (400) and with them typed (200).
+
+**Live before/after: pending re-run (API quota exhausted 2026-11-28).**
+
+| Case | Before (2026-11-28) | After |
+|---|---|---|
+| 5: blurred dahi label, PO-1001 | NEEDS_REVIEW · LOW_CONFIDENCE, EXPIRED_ON_ARRIVAL, INSUFFICIENT_SHELF_LIFE, EXPIRY_MISMATCH · 0.70 · pre-filled expiry 2024-07-09 / batch ADH240624 (both wrong) | Pending re-run |
+| 3: Amulya carton photo, PO-1004 | NEEDS_REVIEW · INSUFFICIENT_SHELF_LIFE, EXPIRY_MISMATCH · 0.90 · all fields correct at ≥ 0.90 (nothing should be blanked) | Pending re-run |
 
 ## Latency and cost
 

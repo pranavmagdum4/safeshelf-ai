@@ -36,6 +36,18 @@ function PriorityBadge({ flags }) {
   return <span className={`badge badge--${severity}`}>{severity === "critical" ? "Critical" : "Warning"}</span>;
 }
 
+// Fields the backend's confidence guard blanked: shown empty, must be typed.
+function ExtractedValue({ value, field, unverified }) {
+  if (unverified.includes(field)) {
+    return (
+      <span className="badge badge--warning" title="Low model confidence - read it from the physical label and type it below">
+        unverified
+      </span>
+    );
+  }
+  return value ?? "-";
+}
+
 function FlagDetailRow({ flag }) {
   return (
     <div style={{ fontSize: "var(--font-size-sm)", marginBottom: 4 }}>
@@ -183,6 +195,11 @@ export default function ReviewPage({ onCountChange, canReview = true }) {
     const hasMatch = Boolean(detail.matched_product) || Boolean(matchLineId);
     const selectedPo = pos.find((po) => String(po.id) === String(matchPoId));
     const isDecided = detail.status === "APPROVED" || detail.status === "REJECTED";
+    const unverified = detail.extracted.unverified || [];
+    const missingTyped = [
+      unverified.includes("expiry") && !correctedExpiry ? "expiry" : null,
+      unverified.includes("batch") && !correctedBatch ? "batch" : null,
+    ].filter(Boolean);
 
     return (
       <div>
@@ -215,22 +232,30 @@ export default function ReviewPage({ onCountChange, canReview = true }) {
           <tbody>
             <tr>
               <td>Product</td>
-              <td>{detail.matched_product ?? "unmatched"}</td>
+              <td>
+                {detail.matched_product ?? "unmatched"}
+                {unverified.includes("sku_text") && (
+                  <>
+                    {" "}
+                    <ExtractedValue field="sku_text" unverified={unverified} />
+                  </>
+                )}
+              </td>
               <td>{detail.matched_po_number ?? "-"}</td>
             </tr>
             <tr>
               <td>Batch</td>
-              <td>{detail.extracted.batch ?? "-"}</td>
+              <td><ExtractedValue value={detail.extracted.batch} field="batch" unverified={unverified} /></td>
               <td>{detail.expected?.batch ?? "-"}</td>
             </tr>
             <tr>
               <td>Mfg date</td>
-              <td>{detail.extracted.mfg ?? "-"}</td>
+              <td><ExtractedValue value={detail.extracted.mfg} field="mfg" unverified={unverified} /></td>
               <td>{detail.expected?.mfg ?? "-"}</td>
             </tr>
             <tr>
               <td>Expiry date</td>
-              <td>{detail.extracted.expiry ?? "-"}</td>
+              <td><ExtractedValue value={detail.extracted.expiry} field="expiry" unverified={unverified} /></td>
               <td>{detail.expected?.expiry ?? "-"}</td>
             </tr>
             <tr>
@@ -309,14 +334,30 @@ export default function ReviewPage({ onCountChange, canReview = true }) {
                 <input type="number" value={unitCount} onChange={(e) => setUnitCount(e.target.value)} />
               </label>
               <label style={{ display: "block", marginBottom: 6 }}>
-                Corrected expiry:{" "}
-                <input type="date" value={correctedExpiry ?? ""} onChange={(e) => setCorrectedExpiry(e.target.value)} />
+                {unverified.includes("expiry") ? "Expiry (unverified - type from label, required):" : "Corrected expiry:"}{" "}
+                <input
+                  type="date"
+                  required={unverified.includes("expiry")}
+                  value={correctedExpiry ?? ""}
+                  onChange={(e) => setCorrectedExpiry(e.target.value)}
+                />
               </label>
               <label style={{ display: "block", marginBottom: 6 }}>
-                Corrected batch:{" "}
-                <input type="text" value={correctedBatch ?? ""} onChange={(e) => setCorrectedBatch(e.target.value)} />
+                {unverified.includes("batch") ? "Batch (unverified - type from label, required):" : "Corrected batch:"}{" "}
+                <input
+                  type="text"
+                  required={unverified.includes("batch")}
+                  value={correctedBatch ?? ""}
+                  onChange={(e) => setCorrectedBatch(e.target.value)}
+                />
               </label>
             </div>
+
+            {canReview && missingTyped.length > 0 && (
+              <p style={{ color: "var(--color-critical-border)", fontSize: "var(--font-size-sm)" }}>
+                Type the unverified {missingTyped.join(" and ")} from the physical label before approving.
+              </p>
+            )}
 
             {canReview && !hasMatch && (
               <p style={{ color: "var(--color-critical-border)", fontSize: "var(--font-size-sm)" }}>
@@ -326,7 +367,7 @@ export default function ReviewPage({ onCountChange, canReview = true }) {
 
             {canReview ? (
               <div style={{ marginTop: 16, display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <Button variant="success" onClick={() => handleReview("approve")} disabled={!hasMatch}>
+                <Button variant="success" onClick={() => handleReview("approve")} disabled={!hasMatch || missingTyped.length > 0}>
                   Approve
                 </Button>
                 <Button variant="danger" onClick={() => handleReview("reject")}>

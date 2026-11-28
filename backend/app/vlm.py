@@ -15,8 +15,11 @@ Dates are ISO "YYYY-MM-DD". Confidences are 0.0-1.0.
 Rules:
 - Indian dates are DD/MM/YYYY. Interpret "10/11/2025" as 10 November 2025.
 - Handle formats like "USE BY 10 NOV 2025", "EXP 11/26" (=> 2026-11 last day unclear => set day if printed else null with lower confidence), "MFG 05/2025".
-- If a label says "BEST BEFORE N MONTHS FROM MFG/PKD" and a mfg date is visible, COMPUTE expiry = mfg + N months and set expiry_or_use_by_date; note the computation in "notes" and lower confidence to <=0.8.
+- If a label says "BEST BEFORE N MONTHS FROM MFG/PKD" and a mfg date is clearly printed, COMPUTE expiry = mfg + N months and set expiry_or_use_by_date; note the computation in "notes" and lower confidence to <=0.8.
 - If a field is unreadable or absent, use null and set its confidence low. NEVER invent a date.
+- LEGIBILITY: if a field is not clearly legible, return null for it and give it a low confidence.
+  NEVER infer, guess or "complete" a year, date or batch from partial characters, blur, context,
+  other fields, or what is typical - a null that a human fills in is always better than a plausible guess.
 - overall_confidence should reflect the worst of the safety-critical fields (expiry, product identity).
 """
 
@@ -44,6 +47,9 @@ class VLMExtraction(BaseModel):
     # Phase 12 (multi-case scanning only): coarse position in the photo,
     # e.g. "top-left", "center". Always None for single-case extractions.
     case_position: Optional[str] = None
+    # Fields blanked by apply_field_confidence_guard(), by API name
+    # ("expiry", "mfg", "batch", "sku_text"). Set by code, never by the model.
+    unverified_fields: list[str] = Field(default_factory=list)
 
 
 # --------------------------------------------------------------------------
@@ -109,7 +115,33 @@ def _wire_to_extraction_dict(wire: _WireLabel) -> dict:
 
 
 def _empty_fallback(notes: str) -> VLMExtraction:
-    return VLMExtraction(overall_confidence=0.0, notes=notes)
+    return apply_field_confidence_guard(VLMExtraction(overall_confidence=0.0, notes=notes))
+
+
+# Model-read field -> the name the API/ScanEvent/review screen use for it.
+GUARDED_FIELDS = {
+    "expiry_or_use_by_date": "expiry",
+    "manufacturing_date": "mfg",
+    "batch_or_lot": "batch",
+    "product_name": "sku_text",
+}
+
+
+def apply_field_confidence_guard(extraction: VLMExtraction) -> VLMExtraction:
+    """Deterministic: any guarded field whose field_confidence is below
+    FIELD_CONFIDENCE_MIN is set to None and listed in unverified_fields, so
+    no low-confidence model value is ever pre-filled for a reviewer. The
+    original value stays only in the raw model response (ScanEvent.vlm_raw).
+    Not applied to the GS1 path, whose values come from the deterministic
+    parser rather than from model reading.
+    """
+    unverified = []
+    updates = {}
+    for field, api_name in GUARDED_FIELDS.items():
+        if getattr(extraction.field_confidence, field) < settings.FIELD_CONFIDENCE_MIN:
+            updates[field] = None
+            unverified.append(api_name)
+    return extraction.model_copy(update={**updates, "unverified_fields": unverified})
 
 
 def extract_label(image_bytes: bytes, media_type: str) -> tuple[VLMExtraction, str]:
@@ -133,7 +165,7 @@ def extract_label(image_bytes: bytes, media_type: str) -> tuple[VLMExtraction, s
     except ValidationError:
         return _empty_fallback(PARSE_FAILED), raw_text
 
-    return extraction, raw_text
+    return apply_field_confidence_guard(extraction), raw_text
 
 
 MULTI_EXTRACTION_PROMPT = """You are a precise label-extraction engine for food/grocery packaging in India.
@@ -151,9 +183,12 @@ Rules:
   worse than a flagged one; that case must still route to human review, not vanish.
 - Indian dates are DD/MM/YYYY. Interpret "10/11/2025" as 10 November 2025.
 - Handle formats like "USE BY 10 NOV 2025", "EXP 11/26", "MFG 05/2025".
-- If a label says "BEST BEFORE N MONTHS FROM MFG/PKD" and a mfg date is visible, COMPUTE expiry = mfg + N
+- If a label says "BEST BEFORE N MONTHS FROM MFG/PKD" and a mfg date is clearly printed, COMPUTE expiry = mfg + N
   months for that case, note the computation in "notes", and lower confidence to <=0.8.
 - NEVER invent a date, SKU, brand, or case for any entry.
+- LEGIBILITY: if a field is not clearly legible, return null for it and give it a low confidence.
+  NEVER infer, guess or "complete" a year, date or batch from partial characters, blur, context,
+  other fields, or what is typical - a null that a human fills in is always better than a plausible guess.
 """
 
 
@@ -181,7 +216,7 @@ def extract_labels_multi(image_bytes: bytes, media_type: str) -> tuple[list[VLME
     except ValidationError:
         return [_empty_fallback(PARSE_FAILED)], raw_text
 
-    return extractions, raw_text
+    return [apply_field_confidence_guard(e) for e in extractions], raw_text
 
 
 BARCODE_EXTRACTION_PROMPT = """You are reading a GS1-128 case barcode printed on food/grocery packaging in India.

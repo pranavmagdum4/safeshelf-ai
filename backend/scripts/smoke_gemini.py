@@ -104,6 +104,7 @@ def _summarise_extraction(extraction: vlm.VLMExtraction, po_number: str | None) 
         "field_confidence": extraction.field_confidence.model_dump(),
         "overall_confidence": extraction.overall_confidence,
         "below_threshold": extraction.overall_confidence < settings.VLM_CONFIDENCE_THRESHOLD,
+        "unverified_fields": extraction.unverified_fields,
         "notes": extraction.notes,
         "reconcile": _reconcile(extraction, po_number),
     }

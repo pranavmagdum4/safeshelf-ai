@@ -47,6 +47,12 @@ PATCHES: list[tuple[str, str]] = [
         "batch.quarantined",
         "ALTER TABLE batch ADD COLUMN IF NOT EXISTS quarantined BOOLEAN NOT NULL DEFAULT FALSE",
     ),
+    (
+        # Per-field confidence guard: which extracted fields were blanked as
+        # unverified. NULL on older rows reads as "none".
+        "scanevent.unverified_fields",
+        "ALTER TABLE scanevent ADD COLUMN IF NOT EXISTS unverified_fields JSON",
+    ),
 ]
 
 # Every statement must contain this. It is what makes the script both

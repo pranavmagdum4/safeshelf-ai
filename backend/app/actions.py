@@ -124,6 +124,14 @@ def approve_scan(session: Session, scan: ScanEvent, current_user: User, body: Re
     final_expiry = body.corrected_expiry or scan.extracted_expiry
     final_batch = body.corrected_batch or scan.extracted_batch
 
+    # Fields the confidence guard blanked must be typed by the reviewer -
+    # never silently approved empty or as a model guess.
+    unverified = set(scan.unverified_fields or [])
+    if "expiry" in unverified and body.corrected_expiry is None:
+        raise HTTPException(status_code=400, detail="cannot approve: expiry is unverified - enter it from the physical label")
+    if "batch" in unverified and not body.corrected_batch:
+        raise HTTPException(status_code=400, detail="cannot approve: batch is unverified - enter it from the physical label")
+
     if scan.matched_product_id is None:
         raise HTTPException(status_code=400, detail="cannot approve: no product matched to this scan")
     if scan.po_id is None:

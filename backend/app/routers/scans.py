@@ -113,6 +113,7 @@ def _to_scan_result(scan: ScanEvent, session: Session) -> ScanResult:
             batch=scan.extracted_batch,
             sku_text=scan.extracted_sku_text,
             barcode=scan.extracted_barcode,
+            unverified=scan.unverified_fields or [],
         ),
         vlm_confidence=scan.vlm_confidence,
         matched_product=product.sku_code if product else None,
@@ -181,6 +182,7 @@ def _create_multi_scan(
             status=ScanStatus(status.value),
             scan_group_id=scan_group_id,
             case_position=extraction.case_position,
+            unverified_fields=extraction.unverified_fields,
         )
         session.add(scan)
         session.commit()
@@ -203,6 +205,7 @@ def _create_multi_scan(
                     batch=scan.extracted_batch,
                     sku_text=scan.extracted_sku_text,
                     barcode=scan.extracted_barcode,
+                    unverified=scan.unverified_fields or [],
                 ),
                 vlm_confidence=scan.vlm_confidence,
                 matched_product=product.sku_code if product else None,
@@ -331,6 +334,7 @@ async def create_scan(
         flags=_flags_to_stored(flags),
         status=ScanStatus(status.value),
         entry_method=entry_method,
+        unverified_fields=extraction.unverified_fields,
     )
     session.add(scan)
     session.commit()
@@ -351,6 +355,7 @@ async def create_scan(
             batch=scan.extracted_batch,
             sku_text=scan.extracted_sku_text,
             barcode=scan.extracted_barcode,
+            unverified=scan.unverified_fields or [],
         ),
         vlm_confidence=scan.vlm_confidence,
         matched_product=product.sku_code if product else None,

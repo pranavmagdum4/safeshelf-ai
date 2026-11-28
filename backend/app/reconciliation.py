@@ -102,14 +102,23 @@ def reconcile(
     """
     flags: list[Flag] = []
 
-    if extraction.overall_confidence < settings.VLM_CONFIDENCE_THRESHOLD:
-        flags.append(
-            _flag(
-                FlagCode.LOW_CONFIDENCE,
+    low_overall = extraction.overall_confidence < settings.VLM_CONFIDENCE_THRESHOLD
+    if low_overall or extraction.unverified_fields:
+        # One LOW_CONFIDENCE flag covers both triggers. A field the per-field
+        # guard blanked must be typed by a human, so it can never auto-approve
+        # even when overall_confidence clears the threshold.
+        reasons = []
+        if low_overall:
+            reasons.append(
                 f"overall_confidence {extraction.overall_confidence:.2f} is below "
-                f"threshold {settings.VLM_CONFIDENCE_THRESHOLD:.2f}",
+                f"threshold {settings.VLM_CONFIDENCE_THRESHOLD:.2f}"
             )
-        )
+        if extraction.unverified_fields:
+            reasons.append(
+                f"unverified (field confidence below {settings.FIELD_CONFIDENCE_MIN:.2f}, left blank "
+                f"for the reviewer): {', '.join(extraction.unverified_fields)}"
+            )
+        flags.append(_flag(FlagCode.LOW_CONFIDENCE, "; ".join(reasons)))
 
     if extraction.expiry_or_use_by_date is None:
         flags.append(_flag(FlagCode.UNREADABLE_EXPIRY, "no expiry date could be extracted from the label"))

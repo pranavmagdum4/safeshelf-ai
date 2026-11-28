@@ -24,6 +24,10 @@ class ExtractedFields(BaseModel):
     batch: Optional[str] = None
     sku_text: Optional[str] = None
     barcode: Optional[str] = None
+    # Names of the fields above that were blanked as unverified (low
+    # per-field confidence). The review screen shows them empty and asks the
+    # supervisor to type them.
+    unverified: list[str] = []
 
 
 class ExpectedFields(BaseModel):

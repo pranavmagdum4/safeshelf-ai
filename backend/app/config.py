@@ -44,6 +44,11 @@ class Settings(BaseSettings):
 
     # Reconciliation thresholds — named here, never inlined as magic numbers.
     VLM_CONFIDENCE_THRESHOLD: float = 0.85
+    # Per-field guard (applied in app/vlm.py): a model-read field whose own
+    # confidence is below this is stored as null and marked "unverified", so
+    # the reviewer types it instead of confirming a pre-filled guess. The
+    # model's original value survives only in the raw response.
+    FIELD_CONFIDENCE_MIN: float = 0.80
     FSSAI_MIN_REMAINING_PCT: float = 0.30
     EXPIRY_TOLERANCE_DAYS: int = 2
     SHELF_LIFE_INCONSISTENCY_PCT: float = 0.10

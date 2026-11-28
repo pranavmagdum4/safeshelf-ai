@@ -185,6 +185,10 @@ class ScanEvent(SQLModel, table=True):
     case_position: Optional[str] = None
     # Phase 13: which rung of the no-label fallback ladder produced this scan.
     entry_method: EntryMethod = EntryMethod.VLM_LABEL
+    # Fields the per-field confidence guard blanked ("expiry", "mfg",
+    # "batch", "sku_text"). The reviewer must type these; the model's original
+    # values are kept only in vlm_raw.
+    unverified_fields: list[str] = Field(default_factory=list, sa_column=Column(JSON))
     # Phase 15: set exactly once, the first time a scan is rejected - never
     # regenerated on a re-review, so re-downloading always returns the same memo.
     rejection_memo_path: Optional[str] = None
