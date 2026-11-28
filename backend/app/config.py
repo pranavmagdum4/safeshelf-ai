@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -5,8 +7,26 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     DATABASE_URL: str
+
+    # Model provider (app/llm_provider.py is the only place these are read).
+    # "gemini" (default) uses the google-genai SDK: an AI Studio key for dev,
+    # or Vertex AI with Application Default Credentials when
+    # GOOGLE_GENAI_USE_VERTEXAI is true. "anthropic" keeps the original
+    # Claude path available as an option.
+    LLM_PROVIDER: Literal["gemini", "anthropic"] = "gemini"
+    GEMINI_API_KEY: str = ""
+    GOOGLE_GENAI_USE_VERTEXAI: bool = False
+    GOOGLE_CLOUD_PROJECT: str = ""
+    GOOGLE_CLOUD_LOCATION: str = "global"
     ANTHROPIC_API_KEY: str = ""
-    VLM_MODEL: str = ""
+    # Model IDs are configuration, never hard-coded in feature modules. The
+    # defaults are the current stable Gemini Flash; set both explicitly when
+    # LLM_PROVIDER=anthropic.
+    VLM_MODEL: str = "gemini-3.8-flash"
+    # Gemini 3.x controls reasoning with thinking_level (not a token
+    # budget). Extraction is transcription, not reasoning - keep it at the
+    # lowest level gemini-3.8-flash accepts.
+    GEMINI_THINKING_LEVEL: str = "low"
 
     FRONTEND_ORIGIN: str = "http://localhost:5173"
 
@@ -76,11 +96,11 @@ class Settings(BaseSettings):
     # Phase 25: RAG-grounded FSSAI compliance layer. Embeddings run locally
     # via sentence-transformers (zero API cost, no rate limit) - only
     # generation goes through the provider layer, and only on an explicit
-    # supervisor action (never automatically). RAG_MODEL is deliberately a
-    # small/fast/inexpensive Claude model - grounding over a handful of
-    # retrieved chunks doesn't need a top-tier model.
+    # supervisor action (never automatically). Grounding over a handful of
+    # retrieved chunks doesn't need a top-tier model; a Flash-Lite ID is a
+    # reasonable override via env.
     EMBEDDING_MODEL_NAME: str = "all-MiniLM-L6-v2"
-    RAG_MODEL: str = "claude-haiku-4-5-20251001"
+    RAG_MODEL: str = "gemini-3.8-flash"
     RAG_TOP_K: int = 3
     # Below this best-match cosine similarity, the corpus doesn't support
     # the question - refuse/defer rather than let the model answer from its
