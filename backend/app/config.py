@@ -27,6 +27,12 @@ class Settings(BaseSettings):
     # budget). Extraction is transcription, not reasoning - keep it at the
     # lowest level gemini-3.8-flash accepts.
     GEMINI_THINKING_LEVEL: str = "low"
+    # Per-request timeout, and bounded retries with exponential backoff +
+    # jitter on 429/503 only. After the last retry the call fails safely
+    # (vlm_call_failed -> LOW_CONFIDENCE -> human review), as before.
+    GEMINI_TIMEOUT_SECONDS: float = 30.0
+    GEMINI_MAX_RETRIES: int = 3
+    GEMINI_RETRY_BASE_SECONDS: float = 2.0
 
     FRONTEND_ORIGIN: str = "http://localhost:5173"
 

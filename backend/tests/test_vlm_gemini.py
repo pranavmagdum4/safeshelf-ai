@@ -403,7 +403,10 @@ def test_csv_never_calls_model():
 def test_ai_studio_client_by_default():
     with patch.object(llm_provider.genai, "Client") as client_cls:
         llm_provider._genai_client()
-    client_cls.assert_called_once_with(vertexai=False, api_key="fake-key")
+    client_cls.assert_called_once()
+    kwargs = client_cls.call_args.kwargs
+    assert kwargs["vertexai"] is False and kwargs["api_key"] == "fake-key"
+    assert kwargs["http_options"].timeout == 30_000
 
 
 def test_vertex_client_when_flag_set(monkeypatch):
@@ -412,7 +415,11 @@ def test_vertex_client_when_flag_set(monkeypatch):
     with patch.object(llm_provider.genai, "Client") as client_cls:
         llm_provider._genai_client()
     # ADC: no api_key passed.
-    client_cls.assert_called_once_with(vertexai=True, project="demo-project", location="us-central1")
+    client_cls.assert_called_once()
+    kwargs = client_cls.call_args.kwargs
+    assert (kwargs["vertexai"], kwargs["project"], kwargs["location"]) == (True, "demo-project", "us-central1")
+    assert "api_key" not in kwargs
+    assert kwargs["http_options"].timeout == 30_000
 
 
 def test_vertex_extraction_end_to_end(monkeypatch):

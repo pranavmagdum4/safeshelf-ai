@@ -21,12 +21,14 @@ and friends.
 
 import base64
 import logging
+import random
 import re
 import time
 from typing import Any, Optional
 
 import anthropic
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 from pydantic import TypeAdapter, ValidationError
 
@@ -74,6 +76,7 @@ def _log_call(
     input_tokens: Optional[int] = None,
     output_tokens: Optional[int] = None,
     thinking_tokens: Optional[int] = None,
+    attempts: int = 1,
 ) -> None:
     stats = {
         "op": op,
@@ -83,6 +86,7 @@ def _log_call(
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "thinking_tokens": thinking_tokens,
+        "attempts": attempts,
         "outcome": outcome,
     }
     logger.info(
@@ -117,6 +121,16 @@ def _anthropic_usage(response: Any) -> dict:
 # --------------------------------------------------------------------------
 
 
+def _genai_http_options() -> genai_types.HttpOptions:
+    # timeout is in milliseconds. SDK-internal retries are switched off
+    # (attempts=1) so _with_retries below is the only retry policy: one
+    # place, logged, and testable.
+    return genai_types.HttpOptions(
+        timeout=int(settings.GEMINI_TIMEOUT_SECONDS * 1000),
+        retry_options=genai_types.HttpRetryOptions(attempts=1),
+    )
+
+
 def _genai_client() -> genai.Client:
     """AI Studio (API key) by default; Vertex AI with Application Default
     Credentials when GOOGLE_GENAI_USE_VERTEXAI is set. vertexai is always
@@ -127,10 +141,57 @@ def _genai_client() -> genai.Client:
             vertexai=True,
             project=settings.GOOGLE_CLOUD_PROJECT or None,
             location=settings.GOOGLE_CLOUD_LOCATION or None,
+            http_options=_genai_http_options(),
         )
     if not settings.GEMINI_API_KEY:
         raise GenerationUnavailable("GEMINI_API_KEY not configured")
-    return genai.Client(vertexai=False, api_key=settings.GEMINI_API_KEY)
+    return genai.Client(vertexai=False, api_key=settings.GEMINI_API_KEY, http_options=_genai_http_options())
+
+
+# HTTP statuses worth retrying: rate limit and "model overloaded". Anything
+# else (bad request, auth, timeout, safety) fails immediately.
+_RETRYABLE_STATUS = {429, 503}
+
+# Indirection so tests can run the backoff without real sleeps.
+_sleep = time.sleep
+
+
+def _is_retryable(exc: Exception) -> bool:
+    return isinstance(exc, genai_errors.APIError) and getattr(exc, "code", None) in _RETRYABLE_STATUS
+
+
+def _attempts_from(exc: Exception, default: int) -> int:
+    return getattr(exc, "llm_attempts", default)
+
+
+def _backoff_seconds(retry_index: int) -> float:
+    """Exponential backoff with equal jitter: base * 2**n, half fixed and
+    half random. With the 2s default: ~1-2s, 2-4s, 4-8s."""
+    delay = settings.GEMINI_RETRY_BASE_SECONDS * (2**retry_index)
+    return delay / 2 + random.uniform(0, delay / 2)
+
+
+def _with_retries(call, *, op: str, model: str):
+    """Runs call(), retrying up to GEMINI_MAX_RETRIES times on 429/503.
+    Returns (result, attempts). Re-raises the last exception when retries
+    are exhausted or the error isn't retryable - callers turn that into
+    their normal safe failure."""
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return call(), attempt
+        except Exception as exc:
+            retries_used = attempt - 1
+            if not _is_retryable(exc) or retries_used >= settings.GEMINI_MAX_RETRIES:
+                exc.llm_attempts = attempt
+                raise
+            wait = _backoff_seconds(retries_used)
+            logger.info(
+                f"llm_retry op={op} provider=gemini model={model} attempt={attempt} "
+                f"status={getattr(exc, 'code', None)} wait_s={wait:.1f}"
+            )
+            _sleep(wait)
 
 
 def _anthropic_client() -> anthropic.Anthropic:
@@ -218,6 +279,7 @@ def extract_structured(
 def _extract_structured_gemini(file_bytes, mime_type, prompt, schema, max_tokens):
     model = settings.VLM_MODEL
     started = time.perf_counter()
+    attempts = 1
     try:
         client = _genai_client()
         config = genai_types.GenerateContentConfig(
@@ -227,16 +289,18 @@ def _extract_structured_gemini(file_bytes, mime_type, prompt, schema, max_tokens
             max_output_tokens=max_tokens,
             thinking_config=genai_types.ThinkingConfig(thinking_level=settings.GEMINI_THINKING_LEVEL),
         )
-        response = client.models.generate_content(
+        contents = [genai_types.Part.from_bytes(data=file_bytes, mime_type=mime_type), prompt]
+        response, attempts = _with_retries(
+            lambda: client.models.generate_content(model=model, contents=contents, config=config),
+            op="extract",
             model=model,
-            contents=[genai_types.Part.from_bytes(data=file_bytes, mime_type=mime_type), prompt],
-            config=config,
         )
-    except Exception as exc:  # network, auth, quota, SDK, bad config - never crash the caller
-        _log_call(op="extract", provider="gemini", model=model, started=started, outcome=VLM_CALL_FAILED)
+    except Exception as exc:  # network, auth, quota, timeout, SDK, bad config - never crash the caller
+        attempts = _attempts_from(exc, attempts)
+        _log_call(op="extract", provider="gemini", model=model, started=started, outcome=VLM_CALL_FAILED, attempts=attempts)
         return None, f"{VLM_CALL_FAILED}: {exc}", VLM_CALL_FAILED
 
-    usage = _gemini_usage(response)
+    usage = {**_gemini_usage(response), "attempts": attempts}
     raw_text = _gemini_text(response)
     finish, block_reason = _gemini_finish(response)
 
@@ -331,15 +395,22 @@ def _generate_text_gemini(prompt: str, *, system: Optional[str], max_tokens: int
             max_output_tokens=max_tokens,
             thinking_config=genai_types.ThinkingConfig(thinking_level=settings.GEMINI_THINKING_LEVEL),
         )
-        response = client.models.generate_content(model=model, contents=prompt, config=config)
+        response, attempts = _with_retries(
+            lambda: client.models.generate_content(model=model, contents=prompt, config=config),
+            op="generate",
+            model=model,
+        )
     except GenerationUnavailable:
         _log_call(op="generate", provider="gemini", model=model, started=started, outcome="not_configured")
         raise
     except Exception as exc:
-        _log_call(op="generate", provider="gemini", model=model, started=started, outcome="call_failed")
+        _log_call(
+            op="generate", provider="gemini", model=model, started=started, outcome="call_failed",
+            attempts=_attempts_from(exc, 1),
+        )
         raise GenerationUnavailable(f"gemini call failed: {exc}") from exc
 
-    usage = _gemini_usage(response)
+    usage = {**_gemini_usage(response), "attempts": attempts}
     finish, block_reason = _gemini_finish(response)
     if finish == genai_types.FinishReason.MAX_TOKENS:
         _log_call(op="generate", provider="gemini", model=model, started=started, outcome=RESPONSE_TRUNCATED, **usage)
