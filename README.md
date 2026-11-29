@@ -112,11 +112,15 @@ cd ../frontend && npm install && npm run dev     # http://localhost:5173
 
 ## Screenshots
 
-_Placeholders: to be added._
+**Review queue.** Every flagged scan, with the deterministic reason for each flag.
 
-| Scan | Review queue (unverified fields) | FEFO worklist | Audit trail |
-|---|---|---|---|
-| `docs/screenshots/scan.png` | `docs/screenshots/review.png` | `docs/screenshots/worklist.png` | `docs/screenshots/audit.png` |
+![Review queue with three flagged scans](docs/screenshots/02-review-queue.png)
+
+**Review detail: low-confidence fields blanked, not pre-filled.** The blurred-label case from the smoke test. Expiry, mfg date and batch are shown as *unverified*, and Approve stays disabled until the supervisor types them from the physical label. *Gemini's recorded response from the 28 Nov run, replayed through the real pipeline.*
+
+![Review detail of scan #42 with unverified badges and Approve disabled](docs/screenshots/03-review-unverified.png)
+
+_Scan (auto-approved) and FEFO worklist screenshots to follow._
 
 ## Demo video
 
